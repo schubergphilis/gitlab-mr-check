@@ -1,3 +1,10 @@
+## v1.5.0 (2026-06-01)
+
+### Bug Fixes
+
+- update deps for audit ccv's
+- **audit**: push MR filters to GitLab to prevent 504 timeouts
+
 ## v1.4.2 (2026-05-08)
 
 ### Bug Fixes

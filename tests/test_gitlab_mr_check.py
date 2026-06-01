@@ -75,13 +75,12 @@ def test_get_mrs_by_projects_uses_supplied_name_for_lazy_projects() -> None:
             raise AttributeError(msg)
 
     mr_a = SimpleNamespace(state='merged')
-    mr_b = SimpleNamespace(state='opened')
     projects = [
-        ('group/repo-one', _RaisingOnAttrs([mr_a, mr_b])),
+        ('group/repo-one', _RaisingOnAttrs([mr_a])),
         ('group/repo-two', _RaisingOnAttrs([])),
     ]
 
-    result = get_mrs_by_projects(projects, filters=[mr_is_merged])
+    result = get_mrs_by_projects(projects, state='merged', iterator=True)
 
     assert set(result) == {'group/repo-one', 'group/repo-two'}
     assert result['group/repo-one'] == [mr_a]

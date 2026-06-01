@@ -18,7 +18,6 @@
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from functools import partial
 from typing import Any
 
 import gitlab
@@ -138,14 +137,14 @@ def mr_updated_in_years(mr: gitlab.v4.objects.ProjectMergeRequest, years: list[i
     return datetime.fromisoformat(mr.updated_at).year in years
 
 
-def get_mrs_by_project(project: gitlab.v4.objects.Project, filters: list[Any]) -> list[Any]:
-    """Return all MRs from a project that pass every filter predicate."""
-    return [mr for mr in project.mergerequests.list(all=True) if all(f(mr) for f in filters)]
+def get_mrs_by_project(project: gitlab.v4.objects.Project, **list_kwargs: Any) -> list[Any]:  # noqa: ANN401
+    """Return all MRs from a project matching the given server-side list filters."""
+    return list(project.mergerequests.list(**list_kwargs))
 
 
-def get_mrs_by_projects(projects: list[tuple[str, Any]], filters: list[Any]) -> dict[str, list[Any]]:
-    """Return a mapping of project name to filtered MR list for each (name, project) pair."""
-    return {name: get_mrs_by_project(project, filters) for name, project in projects}
+def get_mrs_by_projects(projects: list[tuple[str, Any]], **list_kwargs: Any) -> dict[str, list[Any]]:  # noqa: ANN401
+    """Return a mapping of project name to MR list using the given server-side list filters."""
+    return {name: get_mrs_by_project(project, **list_kwargs) for name, project in projects}
 
 
 def evaluate_mrs_4eyes_per_project(project_mrs: dict[str, list[Any]]) -> list[ProjectMRAuditResult]:
@@ -178,7 +177,7 @@ def audit(url: str, token: str, config: Config) -> list[ProjectMRAuditResult]:
         List of per-project audit results, sorted by pass status, with empty projects excluded.
     """
     LOGGER.info('Starting audit validation for GitLab Merge Requests 4-eyes approval')
-    gl = gitlab.Gitlab(url, token)
+    gl = gitlab.Gitlab(url, token, retry_transient_errors=True, timeout=60)
 
     LOGGER.info('Getting the groups recursively')
     gl_groups = []
@@ -198,9 +197,14 @@ def audit(url: str, token: str, config: Config) -> list[ProjectMRAuditResult]:
     LOGGER.info('Found %d project(s)', len(gl_projects))
 
     LOGGER.info('Getting the merge requests under the projects')
+    years = config.gitlab.audit.years
     gl_project_mrs = get_mrs_by_projects(
         projects=gl_projects,
-        filters=[mr_is_merged, partial(mr_updated_in_years, years=config.gitlab.audit.years)],
+        state='merged',
+        updated_after=f'{min(years)}-01-01T00:00:00Z',
+        updated_before=f'{max(years) + 1}-01-01T00:00:00Z',
+        iterator=True,
+        per_page=50,
     )
 
     LOGGER.info('Evaluating merge requests for 4-eyes approval')

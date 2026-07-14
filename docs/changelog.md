@@ -1,3 +1,13 @@
+## v1.6.0 (2026-07-14)
+
+### Bug Fixes
+
+- resolve pip-audit findings for click, msgpack, and pip
+
+### Features
+
+- handle indirect merges and non-trunk MRs in 4-eyes audit
+
 ## v1.5.0 (2026-06-01)
 
 ### Bug Fixes

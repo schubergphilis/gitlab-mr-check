@@ -94,7 +94,13 @@ def main() -> None:
         sys.exit(f'Invalid config: {exc}')
     results = audit(url=args.url, token=args.token, config=config)
     rows = [
-        {'project': r.name, 'iid': mr.iid, 'passed': mr.passed, 'reasoning': mr.reasoning}
+        {
+            'project': r.name,
+            'iid': mr.iid,
+            'passed': mr.passed,
+            'indirect_merge': mr.indirect_merge,
+            'reasoning': mr.reasoning,
+        }
         for r in results
         for mr in r.mr_results
     ]

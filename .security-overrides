@@ -24,3 +24,7 @@
 # PYSEC-2025-0001
 CVE-2026-41066
 CVE-2026-3219::2026-07-28
+# click is pinned <=8.2.1 (dev group) because mkdocs breaks on newer click
+# (mkdocs/mkdocs#4032); the fix (8.3.3) is unreachable until that lands. Re-review
+# on expiry: check whether mkdocs works with click>=8.3.3 and drop the pin.
+PYSEC-2026-2132::2026-08-14

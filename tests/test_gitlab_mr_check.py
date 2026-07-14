@@ -65,61 +65,75 @@ def test_mr_updated_in_years() -> None:
     assert mr_updated_in_years(mr, [2023, 2025]) is False
 
 
-def _raising_notes() -> SimpleNamespace:
-    """Notes stand-in that fails the test if its list() is ever called."""
+def _merge_mr(
+    *,
+    draft: bool = False,
+    squash: bool = False,
+    sha: str = 'head',
+    merge_commit_sha: str | None = 'mergecommit',
+) -> gitlab.v4.objects.ProjectMergeRequest:
+    """Build a minimal merged-MR stand-in for indirect-merge detection."""
+    return cast(
+        'gitlab.v4.objects.ProjectMergeRequest',
+        SimpleNamespace(
+            draft=draft,
+            work_in_progress=False,
+            squash=squash,
+            squash_commit_sha=None,
+            sha=sha,
+            merge_commit_sha=merge_commit_sha,
+        ),
+    )
 
-    def _fail(**_: object) -> list[Any]:
-        msg = 'notes.list should not be called when merge fields are populated'
+
+def _project_with_parents(parent_ids: list[str]) -> gitlab.v4.objects.Project:
+    """Fake project whose merge commit reports the given parent ids."""
+    commit = SimpleNamespace(parent_ids=parent_ids)
+    return cast('gitlab.v4.objects.Project', SimpleNamespace(commits=SimpleNamespace(get=lambda _sha: commit)))
+
+
+def _raising_project() -> gitlab.v4.objects.Project:
+    """Fake project that fails the test if its merge commit is ever fetched."""
+
+    def _fail(_sha: str) -> object:
+        msg = 'commits.get should not be called for this MR'
         raise AssertionError(msg)
 
-    return SimpleNamespace(list=_fail)
+    return cast('gitlab.v4.objects.Project', SimpleNamespace(commits=SimpleNamespace(get=_fail)))
 
 
-def test_mr_is_indirect_merge_detects_manual_note() -> None:
-    """An MR with no merge fields but a 'merged manually' system note is indirect."""
-    note = SimpleNamespace(system=True, body='merged manually')
-    mr = cast(
-        'gitlab.v4.objects.ProjectMergeRequest',
-        SimpleNamespace(
-            merge_user=None,
-            merge_commit_sha=None,
-            squash_commit_sha=None,
-            notes=SimpleNamespace(list=lambda **_: [note]),
-        ),
-    )
-    assert mr_is_indirect_merge(mr) is True
+def test_mr_is_indirect_merge_true_for_merged_draft() -> None:
+    """A merged MR that is still a draft cannot have been merged through GitLab."""
+    mr = _merge_mr(draft=True)
+    assert mr_is_indirect_merge(mr, _raising_project(), 'merge') is True
 
 
-def test_mr_is_indirect_merge_false_when_merge_user_set() -> None:
-    """A recorded merge user means a real GitLab merge; notes are never consulted."""
-    mr = cast(
-        'gitlab.v4.objects.ProjectMergeRequest',
-        SimpleNamespace(
-            merge_user={'username': 'someone'},
-            merge_commit_sha=None,
-            squash_commit_sha=None,
-            notes=_raising_notes(),
-        ),
-    )
-    assert mr_is_indirect_merge(mr) is False
+def test_mr_is_indirect_merge_true_when_head_not_parent() -> None:
+    """Merge-commit merge whose parents exclude the MR head is indirect (the !49 shape)."""
+    mr = _merge_mr(sha='head', merge_commit_sha='mc')
+    project = _project_with_parents(['target-tip', 'some-other-branch-head'])
+    assert mr_is_indirect_merge(mr, project, 'merge') is True
 
 
-def test_mr_is_indirect_merge_false_without_manual_note() -> None:
-    """No merge fields and no manual-merge note means it is not an indirect merge."""
-    notes = [
-        SimpleNamespace(system=True, body='changed the description'),
-        SimpleNamespace(system=False, body='merged manually'),  # non-system note must not count
-    ]
-    mr = cast(
-        'gitlab.v4.objects.ProjectMergeRequest',
-        SimpleNamespace(
-            merge_user=None,
-            merge_commit_sha=None,
-            squash_commit_sha=None,
-            notes=SimpleNamespace(list=lambda **_: notes),
-        ),
-    )
-    assert mr_is_indirect_merge(mr) is False
+def test_mr_is_indirect_merge_false_when_head_is_parent() -> None:
+    """A genuine merge commit has the MR head as one of its parents."""
+    mr = _merge_mr(sha='head', merge_commit_sha='mc')
+    project = _project_with_parents(['target-tip', 'head'])
+    assert mr_is_indirect_merge(mr, project, 'merge') is False
+
+
+def test_mr_is_indirect_merge_false_for_fast_forward() -> None:
+    """Fast-forward: merge_commit_sha equals the head, so no commit lookup is needed."""
+    mr = _merge_mr(sha='head', merge_commit_sha='head')
+    assert mr_is_indirect_merge(mr, _raising_project(), 'merge') is False
+
+
+def test_mr_is_indirect_merge_false_for_squash_and_non_merge_methods() -> None:
+    """Squash and non-merge methods rewrite commits; parentage cannot be checked."""
+    squashed = _merge_mr(squash=True, sha='head', merge_commit_sha='mc')
+    assert mr_is_indirect_merge(squashed, _raising_project(), 'merge') is False
+    rebased = _merge_mr(sha='head', merge_commit_sha='mc')
+    assert mr_is_indirect_merge(rebased, _raising_project(), 'rebase_merge') is False
 
 
 def test_project_result_excludes_indirect_from_counts() -> None:
@@ -129,7 +143,7 @@ def test_project_result_excludes_indirect_from_counts() -> None:
         mr_results=[
             MRApprovalResult(iid=1, passed=True, reasoning=''),
             MRApprovalResult(iid=2, passed=False, reasoning=''),
-            MRApprovalResult(iid=3, passed=False, reasoning='', indirect_merge=True),
+            MRApprovalResult(iid=3, passed=True, reasoning='', indirect_merge=True),
         ],
     )
     assert [mr.iid for mr in result.mrs_passed] == [1]
@@ -145,6 +159,7 @@ def _fake_mr(
     approvers: list[str],
     author: str = 'alice',
     target_branch: str = 'main',
+    draft: bool = False,
 ) -> gitlab.v4.objects.ProjectMergeRequest:
     """Build a minimal MR stand-in for the 4-eyes evaluation path."""
     approved_by = [{'user': {'username': name}} for name in approvers]
@@ -160,10 +175,13 @@ def _fake_mr(
             author={'username': author},
             target_branch=target_branch,
             approvals=SimpleNamespace(get=lambda: SimpleNamespace(approved_by=approved_by)),
-            # Populated merge fields => not an indirect merge, so notes are never read.
-            merge_user={'username': 'merger'},
-            merge_commit_sha='abc123',
+            # A genuine direct merge: head is the parent of its own merge commit.
+            draft=draft,
+            work_in_progress=draft,
+            squash=False,
             squash_commit_sha=None,
+            sha='head',
+            merge_commit_sha='mergecommit',
         ),
     )
 
@@ -188,6 +206,16 @@ def test_evaluate_mr_4eyes_keeps_failing_mr_to_default_branch() -> None:
     result = evaluate_mr_4eyes(mr, default_branch='main')
     assert result is not None
     assert result.passed is False
+
+
+def test_evaluate_mr_4eyes_marks_indirect_merge_passed_with_note() -> None:
+    """An unapproved indirect merge is marked passed and flagged with an explanatory note."""
+    mr = _fake_mr(approvers=[], target_branch='main', draft=True)
+    result = evaluate_mr_4eyes(mr, default_branch='main')
+    assert result is not None
+    assert result.indirect_merge is True
+    assert result.passed is True
+    assert 'merged indirectly' in result.reasoning
 
 
 def test_evaluate_mr_4eyes_without_default_branch_skips_filtering() -> None:

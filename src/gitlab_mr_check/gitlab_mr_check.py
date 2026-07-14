@@ -39,11 +39,6 @@ LOGGER_BASENAME = 'gitlab-mr-check'
 LOGGER = logging.getLogger(LOGGER_BASENAME)
 LOGGER.addHandler(logging.NullHandler())
 
-# System-note text GitLab attaches when an MR's commits reached the target branch
-# by another route (sibling branch/MR, direct push, or a git merge outside the UI).
-# Verify this against the target instance; the merge-field short-circuit is the fallback.
-INDIRECT_MERGE_NOTE = 'merged manually'
-
 
 @dataclass
 class MRApprovalResult:
@@ -146,26 +141,50 @@ def mr_is_merged(mr: gitlab.v4.objects.ProjectMergeRequest) -> bool:
     return mr.state == 'merged'
 
 
-def mr_is_indirect_merge(mr: gitlab.v4.objects.ProjectMergeRequest) -> bool:
-    """Return True if the MR was merged indirectly rather than through GitLab.
+def mr_is_indirect_merge(
+    mr: gitlab.v4.objects.ProjectMergeRequest,
+    project: gitlab.v4.objects.Project | None = None,
+    merge_method: str | None = None,
+) -> bool:
+    """Return True if the MR was merged indirectly rather than through its own merge.
 
     An indirect merge is one where the MR's commits reached the target branch by
-    another route (a sibling branch/MR with the same commits, a direct push, or a
-    git merge outside the UI). GitLab flips such an MR to ``merged`` without
-    recording a merge user or merge commit, and attaches a "merged manually"
-    system note. The MR therefore has no approvals of its own, so its 4-eyes
-    result is meaningless and should be reported as informational.
+    another route (a sibling branch/MR with the same commits, or a direct push),
+    after which GitLab auto-marks the MR ``merged``. Such an MR has no approvals
+    of its own, so its 4-eyes result is meaningless and should be reported as
+    informational.
 
-    To keep API calls low we short-circuit on fields already present: if GitLab
-    recorded a merge user or merge/squash commit, it was a real merge and we skip
-    the extra notes call.
+    GitLab's indirect-merge path populates ``merge_commit_sha`` and ``merge_user``
+    (with the pusher) exactly like a real merge, so those fields cannot tell them
+    apart. Two reliable signals are used instead:
+
+    * A ``merged`` MR that is still a ``draft`` cannot have been merged through
+      GitLab (drafts are unmergeable), so its commits arrived by another route.
+    * For a genuine merge-commit merge, the MR's head commit is a parent of
+      ``merge_commit_sha``; for an indirect merge it is not (the recorded merge
+      commit belongs to whichever branch actually carried the commits in).
+
+    The parent check only applies to the default ``merge`` method (squash and
+    rebase rewrite commit SHAs; fast-forward creates no merge commit), and costs
+    one commit lookup. ``project`` is the (possibly lazy) project used to fetch
+    the merge commit; when it or the needed fields are missing, the MR is treated
+    as a genuine merge.
     """
-    if any(getattr(mr, name, None) for name in ('merge_user', 'merge_commit_sha', 'squash_commit_sha')):
+    if getattr(mr, 'draft', False) or getattr(mr, 'work_in_progress', False):
+        return True
+    if (merge_method not in (None, 'merge')) or getattr(mr, 'squash', False) or getattr(mr, 'squash_commit_sha', None):
         return False
-    return any(
-        getattr(note, 'system', False) and INDIRECT_MERGE_NOTE in (getattr(note, 'body', '') or '').lower()
-        for note in mr.notes.list(all=True)
-    )
+    head = getattr(mr, 'sha', None)
+    merge_commit_sha = getattr(mr, 'merge_commit_sha', None)
+    if not head or not merge_commit_sha or project is None:
+        return False
+    if merge_commit_sha == head:  # fast-forward: the head itself is the target tip
+        return False
+    try:
+        parent_ids = project.commits.get(merge_commit_sha).parent_ids
+    except gitlab.exceptions.GitlabError:
+        return False
+    return head not in parent_ids
 
 
 def mr_updated_in_years(mr: gitlab.v4.objects.ProjectMergeRequest, years: list[int]) -> bool:
@@ -186,24 +205,28 @@ def get_mrs_by_projects(projects: list[tuple[str, Any]], **list_kwargs: Any) -> 
 def evaluate_mr_4eyes(
     mr: gitlab.v4.objects.ProjectMergeRequest,
     default_branch: str | None = None,
+    project: gitlab.v4.objects.Project | None = None,
+    merge_method: str | None = None,
 ) -> MRApprovalResult | None:
     """Evaluate a single MR's 4-eyes approval.
 
     Returns ``None`` when the MR should be excluded from the audit: a failed MR
     that did not target the project's ``default_branch`` (the trunk) is not a
     4-eyes concern and is dropped. Failed MRs that were merged indirectly are
-    kept but flagged as informational (see ``mr_is_indirect_merge``).
+    marked ``passed`` (its own approvals do not apply) and flagged
+    ``indirect_merge`` with an explanatory note (see ``mr_is_indirect_merge``).
     """
     result = has_4eyes_approval(mr)
     if result.passed:
         return result
     if default_branch is not None and mr.target_branch != default_branch:
         return None
-    if mr_is_indirect_merge(mr):
+    if mr_is_indirect_merge(mr, project, merge_method):
+        result.passed = True
         result.indirect_merge = True
         result.reasoning = (
             f'MR !{mr.iid} merged indirectly (commits reached the target branch '
-            f'via another branch/MR); its own approvals do not apply'
+            f'via another branch/MR); marked passed - its own approvals do not apply'
         )
     return result
 
@@ -211,18 +234,28 @@ def evaluate_mr_4eyes(
 def evaluate_mrs_4eyes_per_project(
     project_mrs: dict[str, list[Any]],
     default_branches: dict[str, str | None] | None = None,
+    projects: dict[str, Any] | None = None,
+    merge_methods: dict[str, str | None] | None = None,
 ) -> list[ProjectMRAuditResult]:
     """Evaluate 4-eyes approval for every MR in every project.
 
     ``default_branches`` maps a project name to its default branch; failed MRs
-    that did not target it are excluded. When omitted, no branch filtering is
-    applied.
+    that did not target it are excluded. ``projects`` and ``merge_methods`` map a
+    project name to its (lazy) project handle and merge method, used to detect
+    indirect merges. When omitted, no branch filtering / indirect detection that
+    depends on them is applied.
     """
     default_branches = default_branches or {}
+    projects = projects or {}
+    merge_methods = merge_methods or {}
     results = []
     for name, mrs in project_mrs.items():
         default_branch = default_branches.get(name)
-        mr_results = [result for mr in mrs if (result := evaluate_mr_4eyes(mr, default_branch)) is not None]
+        project = projects.get(name)
+        merge_method = merge_methods.get(name)
+        mr_results = [
+            result for mr in mrs if (result := evaluate_mr_4eyes(mr, default_branch, project, merge_method)) is not None
+        ]
         results.append(ProjectMRAuditResult(name=name, mr_results=mr_results))
     return results
 
@@ -261,13 +294,19 @@ def audit(url: str, token: str, config: Config) -> list[ProjectMRAuditResult]:
     LOGGER.info('Getting the projects under the groups')
     gl_projects = []
     default_branches: dict[str, str | None] = {}
+    projects: dict[str, Any] = {}
+    merge_methods: dict[str, str | None] = {}
     for group in gl_groups:
         group_projects = group.projects.list(all=True, archived=False)
         LOGGER.info('  Group %s: %d project(s)', group.full_path, len(group_projects))
         for project in group_projects:
-            LOGGER.info('    Project: %s (default branch: %s)', project.path_with_namespace, project.default_branch)
-            default_branches[project.path_with_namespace] = project.default_branch
-            gl_projects.append((project.path_with_namespace, gl.projects.get(project.id, lazy=True)))
+            name = project.path_with_namespace
+            LOGGER.info('    Project: %s (default branch: %s)', name, project.default_branch)
+            default_branches[name] = project.default_branch
+            merge_methods[name] = getattr(project, 'merge_method', None)
+            lazy_project = gl.projects.get(project.id, lazy=True)
+            projects[name] = lazy_project
+            gl_projects.append((name, lazy_project))
     LOGGER.info('Found %d project(s)', len(gl_projects))
 
     LOGGER.info('Getting the merge requests under the projects')
@@ -282,6 +321,6 @@ def audit(url: str, token: str, config: Config) -> list[ProjectMRAuditResult]:
     )
 
     LOGGER.info('Evaluating merge requests for 4-eyes approval')
-    results = evaluate_mrs_4eyes_per_project(gl_project_mrs, default_branches)
+    results = evaluate_mrs_4eyes_per_project(gl_project_mrs, default_branches, projects, merge_methods)
     results = filter_empty_results_by_field(results, 'mr_results')
     return sort_results_by_field(results, 'passed')

@@ -1,3 +1,9 @@
+## v1.6.1 (2026-07-14)
+
+### Bug Fixes
+
+- detect indirect merges reliably and mark them passed
+
 ## v1.6.0 (2026-07-14)
 
 ### Bug Fixes
